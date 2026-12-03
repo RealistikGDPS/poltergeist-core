@@ -94,9 +94,13 @@ async def like(
     if await ctx.likes.find(session.user.id, target, request.item_id) is not None:
         return LikeError.ALREADY_VOTED
 
-    await ctx.likes.create(
+    stored = await ctx.likes.create(
         session.user.id, target, request.item_id, is_like=request.like
     )
+
+    if not stored:
+        return LikeError.ALREADY_VOTED
+
     await _apply(ctx, target, request.item_id, 1 if request.like else -1)
 
     return None

@@ -62,6 +62,14 @@ class UserRepository:
 
         return None if row is None else User.model_validate(row)
 
+    async def lock(self, user_id: int) -> None:
+        """Holds the user's row until the transaction ends, so that requests
+        by one user that read, decide and then write run one after another."""
+
+        await self._mysql.fetch_val(
+            "SELECT id FROM users WHERE id = %(id)s FOR UPDATE", {"id": user_id}
+        )
+
     async def find_by_username(self, username: str) -> User | None:
         row = await self._mysql.fetch_one(
             f"SELECT {_COLUMNS} FROM users WHERE username = %(username)s "

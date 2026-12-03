@@ -71,11 +71,13 @@ class UserQuestRepository:
     def __init__(self, mysql: ImplementsMySQL) -> None:
         self._mysql = mysql
 
-    async def list_current(self, user_id: int, expires_at: datetime) -> list[UserQuest]:
+    async def list_current(
+        self, user_id: int, expires_at: datetime, *, lock: bool = False
+    ) -> list[UserQuest]:
         rows = await self._mysql.fetch_all(
             "SELECT id, user_id, slot, quest_id, assigned_at, expires_at "
             "FROM user_quests WHERE user_id = %(id)s AND expires_at = %(expires)s "
-            "ORDER BY slot",
+            "ORDER BY slot" + (" FOR UPDATE" if lock else ""),
             {"id": user_id, "expires": expires_at},
         )
 
@@ -84,9 +86,14 @@ class UserQuestRepository:
     async def assign(
         self, user_id: int, slot: int, quest_id: int, expires_at: datetime
     ) -> int:
+        """A slot that already holds a quest for the day is given the new
+        one and keeps its id."""
+
         result = await self._mysql.execute(
             "INSERT INTO user_quests (user_id, slot, quest_id, expires_at) "
-            "VALUES (%(user)s, %(slot)s, %(quest)s, %(expires)s)",
+            "VALUES (%(user)s, %(slot)s, %(quest)s, %(expires)s) AS incoming "
+            "ON DUPLICATE KEY UPDATE quest_id = incoming.quest_id, "
+            "id = LAST_INSERT_ID(user_quests.id)",
             {"user": user_id, "slot": slot, "quest": quest_id, "expires": expires_at},
         )
 
