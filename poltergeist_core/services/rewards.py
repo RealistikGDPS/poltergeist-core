@@ -1,5 +1,6 @@
 import random
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from http import HTTPStatus
 
@@ -133,7 +134,9 @@ async def _state(
 async def _claim(
     ctx: AbstractContext, user_id: int, chest_type: ChestType
 ) -> RewardError.OnSuccess[ChestState]:
-    latest = await ctx.chests.find_latest(user_id, chest_type)
+    # Two claims by one user must not both see the chest as ready.
+    await ctx.users.lock(user_id)
+    latest = await ctx.chests.find_latest(user_id, chest_type, lock=True)
 
     if _seconds_left(latest, chest_type) > 0:
         return RewardError.NOT_READY
@@ -187,22 +190,40 @@ async def rewards(
     return RewardsPayload(small=small, large=large, reward_type=reward_type)
 
 
-async def _assign_quests(ctx: AbstractContext, user_id: int) -> list[tuple[int, Quest]]:
-    expires_at = clock.next_midnight()
+async def _held_quests(
+    ctx: AbstractContext, user_id: int, expires_at: datetime, *, lock: bool = False
+) -> dict[int, tuple[int, Quest]]:
+    """The day's quests by slot, without those retired since they were assigned."""
+
+    current = await ctx.user_quests.list_current(user_id, expires_at, lock=lock)
+    held: dict[int, tuple[int, Quest]] = {}
+
+    for entry in current:
+        quest = await ctx.quests.find_by_id(entry.quest_id)
+
+        if quest is not None:
+            held[entry.slot] = (entry.id, quest)
+
+    return held
+
+
+async def _fill_quests(
+    ctx: AbstractContext,
+    user_id: int,
+    expires_at: datetime,
+    held: dict[int, tuple[int, Quest]],
+) -> None:
     active = await ctx.quests.list_active()
-    assigned: list[tuple[int, Quest]] = []
 
     for slot, item in enumerate(_QUEST_SLOTS, start=1):
         candidates = [quest for quest in active if quest.item is item]
 
-        if not candidates:
+        if slot in held or not candidates:
             continue
 
         quest = random.choice(candidates)
         wire_id = await ctx.user_quests.assign(user_id, slot, quest.id, expires_at)
-        assigned.append((wire_id, quest))
-
-    return assigned
+        held[slot] = (wire_id, quest)
 
 
 async def challenges(
@@ -214,23 +235,21 @@ async def challenges(
         return RewardError.NOT_PERMITTED
 
     expires_at = clock.next_midnight()
-    current = await ctx.user_quests.list_current(user_id, expires_at)
-    assigned: list[tuple[int, Quest]] = []
+    held = await _held_quests(ctx, user_id, expires_at)
 
-    for entry in current:
-        quest = await ctx.quests.find_by_id(entry.quest_id)
+    if len(held) < len(_QUEST_SLOTS):
+        # Only the empty slots are filled, and under the user's lock, so a
+        # second request arriving meanwhile finds them taken.
+        await ctx.users.lock(user_id)
+        held = await _held_quests(ctx, user_id, expires_at, lock=True)
+        await _fill_quests(ctx, user_id, expires_at, held)
 
-        if quest is not None:
-            assigned.append((entry.id, quest))
-
-    if len(assigned) < len(_QUEST_SLOTS):
-        assigned = await _assign_quests(ctx, user_id)
-
-    if len(assigned) < len(_QUEST_SLOTS):
+    if len(held) < len(_QUEST_SLOTS):
         return RewardError.UNAVAILABLE
 
     first, second, third = (
-        _wire.quest(quest, wire_id=wire_id) for wire_id, quest in assigned[:3]
+        _wire.quest(quest, wire_id=wire_id)
+        for _, (wire_id, quest) in sorted(held.items())
     )
 
     return ChallengesPayload(
@@ -245,12 +264,13 @@ async def _available(
     if reward.expires_at is not None and reward.expires_at <= clock.now():
         return RewardError.NOT_FOUND
 
-    if await ctx.secret_rewards.has_claimed(reward.id, user_id):
+    if await ctx.secret_rewards.has_claimed(reward.id, user_id, lock=True):
         return RewardError.ALREADY_CLAIMED
 
     if (
         reward.max_claims is not None
-        and await ctx.secret_rewards.count_claims(reward.id) >= reward.max_claims
+        and await ctx.secret_rewards.count_claims(reward.id, lock=True)
+        >= reward.max_claims
     ):
         return RewardError.EXHAUSTED
 
@@ -265,7 +285,9 @@ async def secret_reward(
     if not await ctx.permissions.has(user_id, Permission.REWARDS_CLAIM):
         return RewardError.NOT_PERMITTED
 
-    reward = await ctx.secret_rewards.find_by_key(reward_key.strip().lower())
+    # Claims of one reward queue on its row; the checks below then read
+    # what the claims before them committed.
+    reward = await ctx.secret_rewards.find_by_key(reward_key.strip().lower(), lock=True)
 
     if reward is None:
         return RewardError.NOT_FOUND

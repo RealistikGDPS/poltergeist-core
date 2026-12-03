@@ -39,10 +39,15 @@ class LikeRepository:
 
     async def create(
         self, user_id: int, target_type: LikeTarget, target_id: int, *, is_like: bool
-    ) -> None:
-        await self._mysql.execute(
+    ) -> bool:
+        """Reports whether the vote was stored. A vote that already exists,
+        including one committed by a concurrent request after this
+        transaction looked, is left as it is."""
+
+        result = await self._mysql.execute(
             "INSERT INTO likes (user_id, target_type, target_id, is_like) "
-            "VALUES (%(user)s, %(type)s, %(target)s, %(like)s)",
+            "VALUES (%(user)s, %(type)s, %(target)s, %(like)s) "
+            "ON DUPLICATE KEY UPDATE id = id",
             {
                 "user": user_id,
                 "type": target_type.value,
@@ -50,3 +55,5 @@ class LikeRepository:
                 "like": is_like,
             },
         )
+
+        return result.affected_rows == 1

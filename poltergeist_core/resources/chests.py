@@ -9,6 +9,10 @@ from poltergeist_core.resources._common import Model
 _COLUMNS = "id, user_id, chest_type, orbs, diamonds, shard, demon_keys, claimed_at"
 
 
+def _lock_clause(lock: bool) -> str:
+    return " FOR UPDATE" if lock else ""
+
+
 class ChestClaim(Model):
     id: int
     user_id: int
@@ -27,11 +31,15 @@ class ChestRepository:
         self._mysql = mysql
 
     async def find_latest(
-        self, user_id: int, chest_type: ChestType
+        self, user_id: int, chest_type: ChestType, *, lock: bool = False
     ) -> ChestClaim | None:
+        """With `lock` the read is a locking one, which sees claims committed
+        after the transaction's snapshot was taken."""
+
         row = await self._mysql.fetch_one(
             f"SELECT {_COLUMNS} FROM chest_claims WHERE user_id = %(id)s "
-            "AND chest_type = %(type)s ORDER BY claimed_at DESC LIMIT 1",
+            "AND chest_type = %(type)s ORDER BY claimed_at DESC LIMIT 1"
+            + _lock_clause(lock),
             {"id": user_id, "type": int(chest_type)},
         )
 
